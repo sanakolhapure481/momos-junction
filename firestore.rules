@@ -1,0 +1,399 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — THE MOMOS JUNCTION
+// ===============================================================
+//
+// Collection: users
+// Document ID: {uid} (must match Firebase Auth UID)
+// Fields:
+//   - uid: string (required, immutable, 1..128 chars, must equal request.auth.uid on create)
+//   - email: string (required, immutable, 0..120 chars, empty or valid email format)
+//   - displayName: string (required, 1..80 chars, mutable by owner)
+//   - role: string (required, immutable, 'customer' on client create; 'admin' granted out-of-band only)
+//   - createdAt: timestamp (required, immutable, must equal request.time on create)
+//
+// Collection: menu_items
+// Document ID: {itemId}
+// Fields:
+//   - name: string (required, 1..80 chars)
+//   - category: string (required, one of 10 exact menu categories)
+//   - description: string (required, 0..300 chars)
+//   - price: number (required, int|float, > 0 and <= 10000)
+//   - inStock: bool (required)
+//   - imageUrl: string (optional, 0..500 chars, empty or https://, http://, or root-relative /path)
+//   - variants: list (optional, <= 10 entries; each is string(1..60) or map { label: string(1..60), price: number(> 0, <= 10000) })
+//   - sortOrder: int (optional, -1000..100000)
+//   - updatedAt: timestamp (required, must equal request.time on create and update)
+//
+// Collection: faqs
+// Document ID: {faqId}
+// Fields:
+//   - question: string (required, 1..160 chars)
+//   - answer: string (required, 1..600 chars)
+//   - keywords: list (required, <= 20 entries, each string 1..50 chars)
+//   - quickReply: bool (required)
+//   - sortOrder: int (optional, -1000..100000)
+//   - updatedAt: timestamp (required, must equal request.time on create and update)
+//
+// Collection: reviews
+// Document ID: {reviewId}
+// Fields:
+//   - userId: string (required, immutable, 1..128 chars, must equal request.auth.uid on create)
+//   - authorName: string (required, 1..60 chars)
+//   - rating: int (required, 1..5)
+//   - comment: string (required, 1..400 chars)
+//   - createdAt: timestamp (required, immutable, must equal request.time on create)
+//
+// Collection: orders
+// Document ID: {orderId}
+// Fields:
+//   - userId: string (required, immutable, 1..128 chars, must equal request.auth.uid on create)
+//   - customerName: string (required, immutable, 1..80 chars)
+//   - tableOrPickup: string (required, immutable, 1..60 chars)
+//   - note: string (required, immutable, 0..300 chars; pass '' when empty)
+//   - items: list (required, immutable, 1..50 entries, each a map with <= 8 keys)
+//   - total: number (required, immutable, int|float, > 0 and <= 100000)
+//   - paymentMethod: string (required, immutable, 'cod' | 'upi')
+//   - upiRef: string (optional, immutable, 0..64 chars, empty or ^[A-Za-z0-9\-_/ ]+$)
+//   - status: string (required, 'Pending' on create; admin may set 'Pending' | 'Preparing' | 'Ready' | 'Completed')
+//   - createdAt: timestamp (required, immutable, must equal request.time on create)
+//   - updatedAt: timestamp (required, must equal request.time on create and update)
+//
+// Note: Optional fields must be omitted rather than set to null.
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', '') == 'admin';
+    }
+
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidPositiveNumber(val, maxVal) {
+      return (val is int || val is float) && val > 0 && val <= maxVal;
+    }
+
+    function isValidOptionalInt(data, field, minVal, maxVal) {
+      return !(field in data)
+        || (data[field] is int && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    function isValidList(listVal, maxSize) {
+      return listVal is list && listVal.size() <= maxSize;
+    }
+
+    function isValidEmail(email) {
+      return email is string
+        && email.size() <= 120
+        && (email.size() == 0
+            || email.matches('^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$'));
+    }
+
+    function isValidImageUrl(url) {
+      return url is string
+        && url.size() <= 500
+        && (url.size() == 0
+            || url.matches('^https://.*')
+            || url.matches('^http://.*')
+            || url.matches('^/([^/].*)?$'));
+    }
+
+    function isValidMenuCategory(category) {
+      return category in [
+        'Steam Momos',
+        'Fried Momos',
+        'Pizza',
+        'Burgers',
+        'Sandwiches',
+        'French Fries',
+        'Cold Coffee',
+        'Milkshakes',
+        'Mojitos & Mocktails',
+        'Cold Drinks'
+      ];
+    }
+
+    function isValidOrderStatus(status) {
+      return status in ['Pending', 'Preparing', 'Ready', 'Completed'];
+    }
+
+    function isValidVariant(v) {
+      return isValidString(v, 1, 60)
+        || (v is map
+            && hasRequiredFields(v, ['label', 'price'])
+            && hasOnlyAllowedFields(v, ['label', 'price'])
+            && isValidString(v.label, 1, 60)
+            && isValidPositiveNumber(v.price, 10000));
+    }
+
+    function areValidVariants(variants) {
+      let n = variants.size();
+      return (n <= 0 || isValidVariant(variants[0]))
+        && (n <= 1 || isValidVariant(variants[1]))
+        && (n <= 2 || isValidVariant(variants[2]))
+        && (n <= 3 || isValidVariant(variants[3]))
+        && (n <= 4 || isValidVariant(variants[4]))
+        && (n <= 5 || isValidVariant(variants[5]))
+        && (n <= 6 || isValidVariant(variants[6]))
+        && (n <= 7 || isValidVariant(variants[7]))
+        && (n <= 8 || isValidVariant(variants[8]))
+        && (n <= 9 || isValidVariant(variants[9]));
+    }
+
+    function areValidKeywords(keywords) {
+      let n = keywords.size();
+      return (n <= 0 || isValidString(keywords[0], 1, 50))
+        && (n <= 1 || isValidString(keywords[1], 1, 50))
+        && (n <= 2 || isValidString(keywords[2], 1, 50))
+        && (n <= 3 || isValidString(keywords[3], 1, 50))
+        && (n <= 4 || isValidString(keywords[4], 1, 50))
+        && (n <= 5 || isValidString(keywords[5], 1, 50))
+        && (n <= 6 || isValidString(keywords[6], 1, 50))
+        && (n <= 7 || isValidString(keywords[7], 1, 50))
+        && (n <= 8 || isValidString(keywords[8], 1, 50))
+        && (n <= 9 || isValidString(keywords[9], 1, 50))
+        && (n <= 10 || isValidString(keywords[10], 1, 50))
+        && (n <= 11 || isValidString(keywords[11], 1, 50))
+        && (n <= 12 || isValidString(keywords[12], 1, 50))
+        && (n <= 13 || isValidString(keywords[13], 1, 50))
+        && (n <= 14 || isValidString(keywords[14], 1, 50))
+        && (n <= 15 || isValidString(keywords[15], 1, 50))
+        && (n <= 16 || isValidString(keywords[16], 1, 50))
+        && (n <= 17 || isValidString(keywords[17], 1, 50))
+        && (n <= 18 || isValidString(keywords[18], 1, 50))
+        && (n <= 19 || isValidString(keywords[19], 1, 50));
+    }
+
+    // Bounds each order item to a map of <= 8 keys while staying safely within
+    // Firestore's 1,000-expression-per-request evaluation limit for 50-item orders.
+    function areValidOrderItems(items) {
+      let n = items.size();
+      return (n <= 0 || (items[0] is map && items[0].size() <= 8))
+        && (n <= 1 || (items[1] is map && items[1].size() <= 8))
+        && (n <= 2 || (items[2] is map && items[2].size() <= 8))
+        && (n <= 3 || (items[3] is map && items[3].size() <= 8))
+        && (n <= 4 || (items[4] is map && items[4].size() <= 8))
+        && (n <= 5 || (items[5] is map && items[5].size() <= 8))
+        && (n <= 6 || (items[6] is map && items[6].size() <= 8))
+        && (n <= 7 || (items[7] is map && items[7].size() <= 8))
+        && (n <= 8 || (items[8] is map && items[8].size() <= 8))
+        && (n <= 9 || (items[9] is map && items[9].size() <= 8))
+        && (n <= 10 || (items[10] is map && items[10].size() <= 8))
+        && (n <= 11 || (items[11] is map && items[11].size() <= 8))
+        && (n <= 12 || (items[12] is map && items[12].size() <= 8))
+        && (n <= 13 || (items[13] is map && items[13].size() <= 8))
+        && (n <= 14 || (items[14] is map && items[14].size() <= 8))
+        && (n <= 15 || (items[15] is map && items[15].size() <= 8))
+        && (n <= 16 || (items[16] is map && items[16].size() <= 8))
+        && (n <= 17 || (items[17] is map && items[17].size() <= 8))
+        && (n <= 18 || (items[18] is map && items[18].size() <= 8))
+        && (n <= 19 || (items[19] is map && items[19].size() <= 8))
+        && (n <= 20 || (items[20] is map && items[20].size() <= 8))
+        && (n <= 21 || (items[21] is map && items[21].size() <= 8))
+        && (n <= 22 || (items[22] is map && items[22].size() <= 8))
+        && (n <= 23 || (items[23] is map && items[23].size() <= 8))
+        && (n <= 24 || (items[24] is map && items[24].size() <= 8))
+        && (n <= 25 || (items[25] is map && items[25].size() <= 8))
+        && (n <= 26 || (items[26] is map && items[26].size() <= 8))
+        && (n <= 27 || (items[27] is map && items[27].size() <= 8))
+        && (n <= 28 || (items[28] is map && items[28].size() <= 8))
+        && (n <= 29 || (items[29] is map && items[29].size() <= 8))
+        && (n <= 30 || (items[30] is map && items[30].size() <= 8))
+        && (n <= 31 || (items[31] is map && items[31].size() <= 8))
+        && (n <= 32 || (items[32] is map && items[32].size() <= 8))
+        && (n <= 33 || (items[33] is map && items[33].size() <= 8))
+        && (n <= 34 || (items[34] is map && items[34].size() <= 8))
+        && (n <= 35 || (items[35] is map && items[35].size() <= 8))
+        && (n <= 36 || (items[36] is map && items[36].size() <= 8))
+        && (n <= 37 || (items[37] is map && items[37].size() <= 8))
+        && (n <= 38 || (items[38] is map && items[38].size() <= 8))
+        && (n <= 39 || (items[39] is map && items[39].size() <= 8))
+        && (n <= 40 || (items[40] is map && items[40].size() <= 8))
+        && (n <= 41 || (items[41] is map && items[41].size() <= 8))
+        && (n <= 42 || (items[42] is map && items[42].size() <= 8))
+        && (n <= 43 || (items[43] is map && items[43].size() <= 8))
+        && (n <= 44 || (items[44] is map && items[44].size() <= 8))
+        && (n <= 45 || (items[45] is map && items[45].size() <= 8))
+        && (n <= 46 || (items[46] is map && items[46].size() <= 8))
+        && (n <= 47 || (items[47] is map && items[47].size() <= 8))
+        && (n <= 48 || (items[48] is map && items[48].size() <= 8))
+        && (n <= 49 || (items[49] is map && items[49].size() <= 8));
+    }
+
+    // ===============================================================
+    // Domain Validators (invoked on both create and update)
+    // ===============================================================
+
+    function isValidUser(data) {
+      let fields = ['uid', 'email', 'displayName', 'role', 'createdAt'];
+      return hasRequiredFields(data, fields)
+        && hasOnlyAllowedFields(data, fields)
+        && isValidString(data.uid, 1, 128)
+        && isValidEmail(data.email)
+        && isValidString(data.displayName, 1, 80)
+        && data.role in ['customer', 'admin']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidMenuItem(data) {
+      return hasRequiredFields(data, ['name', 'category', 'description', 'price', 'inStock', 'updatedAt'])
+        && hasOnlyAllowedFields(data, ['name', 'category', 'description', 'price', 'inStock', 'imageUrl', 'variants', 'sortOrder', 'updatedAt'])
+        && isValidString(data.name, 1, 80)
+        && isValidMenuCategory(data.category)
+        && isValidString(data.description, 0, 300)
+        && isValidPositiveNumber(data.price, 10000)
+        && data.inStock is bool
+        && (!('imageUrl' in data) || isValidImageUrl(data.imageUrl))
+        && (!('variants' in data) || (isValidList(data.variants, 10) && areValidVariants(data.variants)))
+        && isValidOptionalInt(data, 'sortOrder', -1000, 100000)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFaq(data) {
+      return hasRequiredFields(data, ['question', 'answer', 'keywords', 'quickReply', 'updatedAt'])
+        && hasOnlyAllowedFields(data, ['question', 'answer', 'keywords', 'quickReply', 'sortOrder', 'updatedAt'])
+        && isValidString(data.question, 1, 160)
+        && isValidString(data.answer, 1, 600)
+        && isValidList(data.keywords, 20)
+        && areValidKeywords(data.keywords)
+        && data.quickReply is bool
+        && isValidOptionalInt(data, 'sortOrder', -1000, 100000)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidReview(data) {
+      let fields = ['userId', 'authorName', 'rating', 'comment', 'createdAt'];
+      return hasRequiredFields(data, fields)
+        && hasOnlyAllowedFields(data, fields)
+        && isValidString(data.userId, 1, 128)
+        && isValidString(data.authorName, 1, 60)
+        && data.rating is int && data.rating >= 1 && data.rating <= 5
+        && isValidString(data.comment, 1, 400)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidOrder(data) {
+      return hasRequiredFields(data, ['userId', 'customerName', 'tableOrPickup', 'note', 'items', 'total', 'paymentMethod', 'status', 'createdAt', 'updatedAt'])
+        && hasOnlyAllowedFields(data, ['userId', 'customerName', 'tableOrPickup', 'note', 'items', 'total', 'paymentMethod', 'upiRef', 'status', 'createdAt', 'updatedAt'])
+        && isValidString(data.userId, 1, 128)
+        && isValidString(data.customerName, 1, 80)
+        && isValidString(data.tableOrPickup, 1, 60)
+        && isValidString(data.note, 0, 300)
+        && data.items is list
+        && data.items.size() > 0
+        && data.items.size() <= 50
+        && areValidOrderItems(data.items)
+        && isValidPositiveNumber(data.total, 100000)
+        && data.paymentMethod in ['cod', 'upi']
+        && (!('upiRef' in data)
+            || (data.upiRef is string
+                && data.upiRef.size() <= 64
+                && (data.upiRef.size() == 0
+                    || data.upiRef.matches('^[A-Za-z0-9\\-_/ ]+$'))))
+        && isValidOrderStatus(data.status)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Users: contains PII (email). Owner or admin read only.
+    // Self-signup strictly forces role == 'customer'; admin is granted out-of-band.
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isAdmin();
+      allow create: if isOwner(uid)
+        && isValidUser(request.resource.data)
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.role == 'customer'
+        && request.resource.data.createdAt == request.time;
+      allow update: if isOwner(uid)
+        && isValidUser(request.resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName']);
+      allow delete: if false;
+    }
+
+    // Menu Items: public catalog (explicitly requested); admin-only writes.
+    match /menu_items/{itemId} {
+      allow read: if true;
+      allow create, update: if isAdmin()
+        && isValidMenuItem(request.resource.data)
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if isAdmin();
+    }
+
+    // FAQs: public help/chatbot content (explicitly requested); admin-only writes.
+    match /faqs/{faqId} {
+      allow read: if true;
+      allow create, update: if isAdmin()
+        && isValidFaq(request.resource.data)
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if isAdmin();
+    }
+
+    // Reviews: public non-PII reviews (explicitly requested); signed-in create, admin moderate.
+    match /reviews/{reviewId} {
+      allow read: if true;
+      allow create: if isSignedIn()
+        && isValidReview(request.resource.data)
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.createdAt == request.time;
+      allow update: if isAdmin()
+        && isValidReview(request.resource.data)
+        && request.resource.data.userId == resource.data.userId
+        && request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if isAdmin();
+    }
+
+    // Orders: private to owner and admins. Customers can create Pending orders with total > 0.
+    // Admins can only update status and updatedAt.
+    match /orders/{orderId} {
+      allow read: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow create: if isSignedIn()
+        && isValidOrder(request.resource.data)
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.status == 'Pending'
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidOrder(request.resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
+        && isValidOrderStatus(request.resource.data.status)
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if isAdmin();
+    }
+
+    // Default deny catch-all for every other path and subcollection.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
